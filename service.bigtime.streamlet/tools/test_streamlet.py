@@ -917,6 +917,149 @@ class MigrateEpg(unittest.TestCase):
         self.assertIsNone(streamlet.read_setting(target, 'epgUrl'))
 
 
+SK_SAMPLE = '\n'.join([
+    '#EXTM3U',
+    '#EXTINF:-1 tvg-logo="http://x/l.png" tvg-id="CanalPlusSport2SK.sk@SD",Canal+ Sport 2 SK',
+    'http://cdn.invalid/hbbTV/cme-sk-canal-plus-sport2/live_fullhd?offsetSeconds=0',
+    '#EXTINF:-1 tvg-id="CanalPlusSportSK.sk@SD",Canal+ Sport SK',
+    'http://cdn.invalid/hbbTV/cme-sk-canal-plus-sport/live_fullhd?offsetSeconds=0',
+    '#EXTINF:-1 tvg-id="TVLiptov.sk@SD",TV Liptov (1080p)',
+    'https://x/liptov.m3u8',
+    '#EXTINF:-1 tvg-id="ArenaSport1.sk@SD",Arena Sport 1',
+    'http://x/arena.m3u8',
+    '#EXTINF:-1 tvg-id="CanalPlusSport2SK.sk@SD",Canal+ Sport 2 SK',
+    'http://cdn.invalid/druha-adresa-ignorovana',
+    '',
+])
+
+
+class ExtraSport(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, 'sport.m3u')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_extract_takes_only_wanted_and_rewrites_tvg_id(self):
+        block, n = streamlet.extract_extra(SK_SAMPLE)
+        self.assertEqual(n, 2)
+        rows = extinf_rows(block)
+        self.assertEqual([attr(r, 'tvg-id')[0] for r in rows], ['CANALPlusSport2.cz', 'CANALPlusSport.cz'])
+        self.assertIn('tvg-logo="http://x/l.png"', rows[0])                  # ostatné atribúty ostali
+        self.assertIn(',Canal+ Sport 2 SK', rows[0])                         # názov ostal
+        self.assertTrue(rows[1].endswith(',Canal+ Sport 1 SK'))              # prvý kanál dostane číslo v názve
+        self.assertNotIn('Liptov', block)
+        self.assertNotIn('Arena', block)
+        self.assertNotIn('druha-adresa', block)                              # duplicitné ID sa berie raz
+        self.assertIn('live_fullhd?offsetSeconds=0', block)
+
+    def test_extract_nothing_gives_empty(self):
+        self.assertEqual(streamlet.extract_extra(make_playlist(25)), ('', 0))
+
+    def test_extract_keeps_vlc_options_and_handles_crlf(self):
+        text = ('#EXTM3U\r\n#EXTINF:-1 tvg-id="CanalPlusSport3SK.sk@HD",Canal+ Sport 3 SK\r\n'
+                '#EXTVLCOPT:http-user-agent=X\r\nhttp://x/3\r\n')
+        block, n = streamlet.extract_extra(text)
+        self.assertEqual(n, 1)
+        self.assertEqual(block.split('\n')[:3], [
+            '#EXTINF:-1 tvg-id="CANALPlusSport3.cz",Canal+ Sport 3 SK', '#EXTVLCOPT:http-user-agent=X', 'http://x/3'])
+
+    def test_every_wanted_id_is_in_epg_style(self):
+        self.assertEqual(len(streamlet.EXTRA_SPORT), 8)
+        for sk_id, epg_id in streamlet.EXTRA_SPORT.items():
+            self.assertTrue(sk_id.endswith('.sk') and epg_id.startswith('CANALPlusSport') and epg_id.endswith('.cz'))
+
+    def test_append_adds_after_playlist_and_skips_existing_ids(self):
+        block, _ = streamlet.extract_extra(SK_SAMPLE)
+        base = make_playlist(25)
+        out, n = streamlet.append_extra(base, block)
+        self.assertEqual(n, 2)
+        self.assertEqual(streamlet.count_channels(out), 27)
+        self.assertTrue(out.startswith(base))
+        self.assertTrue(out.endswith('\n'))
+        again, n2 = streamlet.append_extra(out, block)                       # už tam sú
+        self.assertEqual((again, n2), (out, 0))
+        self.assertEqual(streamlet.append_extra(base, ''), (base, 0))
+
+    def test_fetch_writes_file_and_failure_keeps_old_copy(self):
+        extra = streamlet.Extra('https://x/sk.m3u', self.path)
+        self.assertTrue(streamlet.fetch_extra(extra, opener=opener_for(SK_SAMPLE)))
+        self.assertEqual((extra.count, extra.note), (2, ''))
+        good = read_file(self.path)
+        self.assertFalse(streamlet.fetch_extra(extra, opener=failing_opener))
+        self.assertEqual(read_file(self.path), good)
+        self.assertEqual(extra.count, 2)
+        self.assertIn('posledná uložená kópia', extra.note)
+        self.assertFalse(streamlet.fetch_extra(extra, opener=opener_for(make_playlist(25))))   # žiadny z kanálov
+        self.assertEqual(read_file(self.path), good)
+        self.assertFalse(streamlet.fetch_extra(extra, opener=opener_for(LIMIT_PAGE)))          # nie je playlist
+        self.assertEqual(read_file(self.path), good)
+
+    def test_fetch_failure_without_old_copy(self):
+        extra = streamlet.Extra('https://x/sk.m3u', self.path)
+        self.assertFalse(streamlet.fetch_extra(extra, opener=failing_opener))
+        self.assertEqual(extra.count, 0)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertNotIn('ostáva', extra.note)
+
+    def test_render_appends_groups_numbers_and_hides_adaptive_for_non_hls(self):
+        block, _ = streamlet.extract_extra(SK_SAMPLE)
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write(block)
+        opts = streamlet.Options(groups=True, adaptive=True, extra_path=self.path)
+        out, _ = streamlet.render(make_playlist(25), None, opts)
+        self.assertEqual(opts.report['extra'], 2)
+        self.assertEqual(streamlet.count_channels(out), 27)
+        canal = [r for r in extinf_rows(out) if 'Canal+' in r]
+        self.assertEqual({attr(r, 'group-title')[0] for r in canal}, {'Šport'})
+        self.assertEqual(len({attr(r, 'tvg-chno')[0] for r in extinf_rows(out)}), 27)    # čísla sú unikátne
+        self.assertNotIn('inputstream.adaptive\nhttp://cdn.invalid', out)               # TS adresy bez ISA
+
+    def test_hide_no_epg_keeps_extras_with_epg_ids(self):
+        block, _ = streamlet.extract_extra(SK_SAMPLE)
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write(block)
+        epg = os.path.join(self.tmp, 'epg.xml')
+        ids = ['Kanal%d.cz' % i for i in range(20)] + ['CANALPlusSport2.cz', 'CANALPlusSport.cz']
+        with open(epg, 'wb') as f:
+            f.write(make_epg_ids(ids))
+        opts = streamlet.Options(hide_no_epg=True, epg_path=epg, extra_path=self.path)
+        out, _ = streamlet.render(make_playlist(25), None, opts)
+        self.assertIn('CANALPlusSport2.cz', out)
+        self.assertEqual(opts.report['no_epg'], ['Kanál %d' % i for i in range(20, 25)])
+
+    def test_signature_follows_extra_file(self):
+        keys = {'a'}
+        off = streamlet.filter_signature(keys, streamlet.Options())
+        no_file = streamlet.filter_signature(keys, streamlet.Options(extra_path=self.path))
+        self.assertEqual(off, no_file)                                       # chýbajúci súbor = ako vypnuté
+        block, _ = streamlet.extract_extra(SK_SAMPLE)
+        with open(self.path, 'w', encoding='utf-8') as f:
+            f.write(block)
+        on = streamlet.filter_signature(keys, streamlet.Options(extra_path=self.path))
+        self.assertNotEqual(off, on)
+        with open(self.path, 'a', encoding='utf-8') as f:
+            f.write('#EXTINF:-1 tvg-id="CANALPlusSport3.cz",Canal+ Sport 3 SK\nhttp://x/3\n')
+        self.assertNotEqual(on, streamlet.filter_signature(keys, streamlet.Options(extra_path=self.path)))
+
+    def test_refresh_downloads_extra_and_failure_does_not_break_main_playlist(self):
+        local, raw = os.path.join(self.tmp, 'l.m3u'), os.path.join(self.tmp, 'raw.m3u')
+
+        def opener(req, timeout=0):
+            if 'sk.m3u' in req.full_url:
+                raise OSError('bez siete')
+            return FakeResponse(make_playlist(25).encode('utf-8'))
+        extra = streamlet.Extra('https://x/sk.m3u', self.path)
+        opts = streamlet.Options(extra_path=self.path)
+        n, _c, written, _r = streamlet.refresh('https://x/cz.m3u', local, raw, None, opener=opener,
+                                               opts=opts, extra=extra)
+        self.assertEqual((n, written), (25, True))
+        self.assertEqual(streamlet.count_channels(read_file(local)), 25)
+        self.assertTrue(extra.note)
+        self.assertNotIn('Canal+', read_file(raw))                           # raw ostáva len z cz.m3u
+
+
 class KodiStub:
     def __init__(self):
         self.iptv_enabled = True
@@ -969,18 +1112,31 @@ class Core(unittest.TestCase):
         import streamlet_core
         self.core = streamlet_core
         KODI.__init__()
+        KODI.settings['extra_sport'] = 'false'      # športové kanály z sk.m3u testujú vlastné testy
         self.real_refresh = streamlet.refresh
         self.calls = 0
         self.fail = False
 
-        def fake_refresh(url, path, raw_path=None, o2=None, timeout=30, opener=None, opts=None):
+        def fake_refresh(url, path, raw_path=None, o2=None, timeout=30, opener=None, opts=None,
+                         extra=None):
             self.calls += 1
             if self.fail:
                 raise OSError('bez siete')
             return self.real_refresh(url, path, raw_path, o2, opener=opener_for(self.playlist),
-                                     opts=opts)
+                                     opts=opts, extra=extra)
         self.playlist = make_playlist()
         streamlet.refresh = fake_refresh
+
+        self.real_fetch_extra = streamlet.fetch_extra
+        self.extra_calls = 0
+        self.sk_playlist = SK_SAMPLE
+        self.sk_fail = False
+
+        def fake_fetch_extra(extra, timeout=30, opener=None):
+            self.extra_calls += 1
+            return self.real_fetch_extra(
+                extra, opener=failing_opener if self.sk_fail else opener_for(self.sk_playlist))
+        streamlet.fetch_extra = fake_fetch_extra
 
         self.real_download_epg = streamlet.download_epg
         self.epg_calls = 0
@@ -996,6 +1152,7 @@ class Core(unittest.TestCase):
 
     def tearDown(self):
         streamlet.refresh = self.real_refresh
+        streamlet.fetch_extra = self.real_fetch_extra
         streamlet.download_epg = self.real_download_epg
         shutil.rmtree(self.tmp)
 
@@ -1370,6 +1527,60 @@ class Core(unittest.TestCase):
         self.core.cycle()
         self.core.cycle()
         self.assertEqual(len(self.local_names()), 30)
+
+    def test_extra_sport_added_to_local_playlist_and_state(self):
+        KODI.settings['extra_sport'] = 'true'
+        state = self.core.cycle()
+        text = read_file(self.core.local_path())
+        self.assertEqual(streamlet.count_channels(text), SAMPLE_CHANNELS + 2)
+        self.assertIn('tvg-id="CANALPlusSport2.cz"', text)
+        self.assertEqual(state['extra_count'], 2)
+        self.assertNotIn('Canal+', read_file(self.core.raw_path()))
+        self.assertIn('Canal+ Sport', '\n'.join(self.core.status_lines()))
+
+    def test_extra_sport_group_is_sport(self):
+        KODI.settings['extra_sport'] = 'true'
+        self.core.cycle()
+        rows = [r for r in extinf_rows(read_file(self.core.local_path())) if 'Canal+' in r]
+        self.assertEqual({attr(r, 'group-title')[0] for r in rows}, {'Šport'})
+
+    def test_extra_sport_off_by_default_setting_removes_channels_without_download(self):
+        KODI.settings['extra_sport'] = 'true'
+        self.core.cycle()
+        KODI.settings['extra_sport'] = 'false'
+        calls = self.calls
+        self.core.cycle()
+        self.assertEqual(streamlet.count_channels(read_file(self.core.local_path())), SAMPLE_CHANNELS)
+        self.assertEqual(self.calls, calls)                                  # bez sťahovania cz.m3u
+
+    def test_enabling_extra_later_downloads_only_sk_playlist(self):
+        self.core.cycle()
+        self.assertEqual(self.extra_calls, 0)
+        KODI.settings['extra_sport'] = 'true'
+        self.core.cycle()
+        self.assertEqual((self.calls, self.extra_calls), (1, 1))
+        self.assertEqual(streamlet.count_channels(read_file(self.core.local_path())), SAMPLE_CHANNELS + 2)
+        self.core.cycle()
+        self.assertEqual(self.extra_calls, 1)                                # súbor už je, nesťahuje sa znova
+
+    def test_extra_failure_keeps_main_playlist_and_retries_later(self):
+        KODI.settings['extra_sport'] = 'true'
+        self.sk_fail = True
+        state = self.core.cycle()
+        self.assertEqual(streamlet.count_channels(read_file(self.core.local_path())), SAMPLE_CHANNELS)
+        self.assertEqual(state['channels'], SAMPLE_CHANNELS)
+        self.assertIn('športové kanály', state['extra_note'])
+        self.assertIn('Upozornenie', '\n'.join(self.core.status_lines()))
+        self.core.cycle()
+        self.assertEqual(self.extra_calls, 1)                                # pauza RETRY_AFTER
+        state = self.core.load_state()
+        state['extra_try'] -= self.core.RETRY_AFTER + 1
+        self.core.save_state(state)
+        self.sk_fail = False
+        state = self.core.cycle()
+        self.assertEqual(self.extra_calls, 2)
+        self.assertEqual(streamlet.count_channels(read_file(self.core.local_path())), SAMPLE_CHANNELS + 2)
+        self.assertNotIn('extra_note', state)
 
 
 if __name__ == '__main__':

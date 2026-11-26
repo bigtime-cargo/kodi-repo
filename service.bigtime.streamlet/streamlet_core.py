@@ -70,6 +70,15 @@ def adaptive_enabled():
         return False
 
 
+def extra_enabled():
+    """Pridať vybrané športové kanály zo slovenského playlistu (Canal+ Sport 1-8)."""
+    return _setting('extra_sport', 'true').lower() != 'false'
+
+
+def extra_url():
+    return _setting('extra_playlist_url', streamlet.DEFAULT_EXTRA_URL)
+
+
 def hide_no_epg_enabled():
     return _setting('hide_no_epg', 'false').lower() == 'true'
 
@@ -122,6 +131,10 @@ def epg_special():
 
 def raw_path():
     return os.path.join(data_dir(), streamlet.RAW_NAME)
+
+
+def extra_path():
+    return os.path.join(data_dir(), streamlet.EXTRA_NAME)
 
 
 def o2_playlist_path():
@@ -266,7 +279,12 @@ def playlist_options():
     return streamlet.Options(
         groups=groups_enabled(), chno_start=chno_start(),
         hide_no_epg=hide_no_epg_enabled() and epg_local_enabled(), epg_path=epg_path(),
-        adaptive=adaptive_enabled())
+        adaptive=adaptive_enabled(), extra_path=extra_path() if extra_enabled() else None)
+
+
+def make_extra():
+    """Zdroj športových kanálov (sk.m3u) alebo None, keď je funkcia vypnutá."""
+    return streamlet.Extra(extra_url(), extra_path()) if extra_enabled() else None
 
 
 def _remember_filter(state, keys, opts, removed):
@@ -278,15 +296,42 @@ def _remember_filter(state, keys, opts, removed):
         log(state['playlist_note'], xbmc.LOGWARNING)
 
 
+def _remember_extra(state, extra):
+    """Poznačí výsledok sťahovania športových kanálov (sk.m3u); chybu zapíše do logu."""
+    if extra is None:
+        state.pop('extra_note', None)
+        return
+    state['extra_try'] = time.time()
+    state['extra_count'] = extra.count
+    if extra.note:
+        state['extra_note'] = extra.note
+        log(extra.note, xbmc.LOGWARNING)
+    else:
+        state.pop('extra_note', None)
+
+
+def ensure_extra(state):
+    """Športové kanály sú zapnuté, ale uložená kópia chýba (prvé zapnutie, nový štart):
+    stiahne ich bez sťahovania hlavného playlistu. Po zlyhaní najskôr po RETRY_AFTER."""
+    extra = make_extra()
+    if extra is None or os.path.isfile(extra.path):
+        return
+    if time.time() - float(state.get('extra_try', 0) or 0) < RETRY_AFTER:
+        return
+    streamlet.fetch_extra(extra)
+    _remember_extra(state, extra)
+
+
 def refresh_playlist(state):
     """Stiahne playlist. Vráti True pri úspechu. Stav sa mení v mieste."""
     now = time.time()
     state['last_try'] = now
     keys = current_o2_keys()
     opts = playlist_options()
+    extra = make_extra()
     try:
         n, changed, written, removed = streamlet.refresh(
-            playlist_url(), local_path(), raw_path(), keys, opts=opts)
+            playlist_url(), local_path(), raw_path(), keys, opts=opts, extra=extra)
     except Exception as exc:
         state['last_fail'] = '%s' % exc
         log('sťahovanie playlistu zlyhalo: %r' % exc, xbmc.LOGWARNING)
@@ -295,8 +340,10 @@ def refresh_playlist(state):
     state['last_ok'] = now
     state['channels'] = n
     _remember_filter(state, keys, opts, removed)
-    log('playlist: %d kanálov, opravených ID %d, vynechaných duplicít %d, bez EPG %d, %s'
-        % (n, changed, len(removed), len(opts.report['no_epg']),
+    _remember_extra(state, extra)
+    log('playlist: %d kanálov, opravených ID %d, vynechaných duplicít %d, bez EPG %d, '
+        'športové kanály zo sk.m3u %d, %s'
+        % (n, changed, len(removed), len(opts.report['no_epg']), opts.report.get('extra', 0),
            'zapísaný' if written else 'bez zmeny'))
     return True
 
@@ -343,6 +390,7 @@ def cycle(force=False):
         if force or is_due(state):
             refresh_playlist(state)
         else:
+            ensure_extra(state)
             apply_filter(state)
         if force and epg_local_enabled():
             state.pop('epg_fail', None)
@@ -379,6 +427,10 @@ def status_lines():
         if hide_no_epg_enabled():
             no_epg = state.get('no_epg') or []
             lines.append('Skryté (bez EPG): %s' % (', '.join(no_epg) if no_epg else 'žiadne'))
+        if extra_enabled():
+            lines.append('Športové kanály zo sk.m3u (Canal+ Sport): %s' % state.get('extra_count', 'ešte nestiahnuté'))
+            if state.get('extra_note'):
+                lines.append('Upozornenie: %s' % state['extra_note'])
         if state.get('playlist_note'):
             lines.append('Upozornenie: %s' % state['playlist_note'])
     if not epg_local_enabled():

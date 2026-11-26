@@ -32,6 +32,26 @@ O2_PLAYLIST = 'special://userdata/addon_data/plugin.video.o2tv/playlist.m3u'
 MIN_O2_CHANNELS = 5          # kratší export O2 je podozrivý, filter sa nepoužije
 MIN_KEY = 3                  # kratší kľúč názvu by párovať príliš veľa
 
+DEFAULT_EXTRA_URL = 'https://repo.streamlet.info/playlists/sk.m3u'
+EXTRA_NAME = 'streamlet-sport.m3u'   # vybrané športové kanály zo sk.m3u (s ID z EPG)
+# Športové kanály zo slovenského playlistu: tvg-id v sk.m3u (bez '@...') -> ID kanála
+# v XMLTV (open-epg.com czech.xml má `CANALPlusSport*.cz`; overené 26. 11. 2026, programy
+# sedia s obrazom streamu). Ostatné kanály sk.m3u sa nepridávajú (regionálne, zahraničné,
+# duplicity s O2 TV a českým playlistom; "Arena Sport 1/2" vysielajú Kanal 1 Sport/Xtra).
+EXTRA_SPORT = {
+    'CanalPlusSportSK.sk': 'CANALPlusSport.cz',
+    'CanalPlusSport2SK.sk': 'CANALPlusSport2.cz',
+    'CanalPlusSport3SK.sk': 'CANALPlusSport3.cz',
+    'CanalPlusSport4SK.sk': 'CANALPlusSport4.cz',
+    'CanalPlusSport5SK.sk': 'CANALPlusSport5.cz',
+    'CanalPlusSport6SK.sk': 'CANALPlusSport6.cz',
+    'CanalPlusSport7SK.sk': 'CANALPlusSport7.cz',
+    'CanalPlusSport8SK.sk': 'CANALPlusSport8.cz',
+}
+# Názov kanála, ak sa má zmeniť (prvý kanál sa v zdroji volá bez čísla, takže by sa zoradil až
+# za "Canal+ Sport 8 SK").
+EXTRA_NAMES = {'CanalPlusSportSK.sk': 'Canal+ Sport 1 SK'}
+
 MIN_CHANNELS = 20            # menej = stiahlo sa niečo iné než playlist
 MAX_BYTES = 5 * 1024 * 1024
 KEEP_RATIO = 0.5             # nový playlist s menej ako polovicou kanálov sa zahodí
@@ -474,21 +494,118 @@ def hide_no_epg(text, ids):
     return out, removed, None
 
 
+# --- športové kanály zo slovenského playlistu ------------------------------------
+#
+# Zo sk.m3u sa berú len kanály z EXTRA_SPORT. Ich tvg-id sa prepíše na ID z XMLTV
+# (`CANALPlusSport2.cz`), takže ich IPTV Simple spáruje s EPG, ktoré už doplnok sťahuje.
+# Vybrané záznamy sa držia v samostatnom súbore (EXTRA_NAME) a pripájajú sa k playlistu
+# pri výrobe lokálneho súboru (render), takže zapnutie/vypnutie nevyžaduje sťahovanie
+# cz.m3u a zlyhanie sk.m3u nikdy nepokazí hlavný playlist.
+
+_ATTR_TVG_ID_SET = re.compile(r'(?<=\s)tvg-id="[^"]*"')
+
+
+def _set_tvg_id(extinf, tvg_id, new_name=None):
+    cr = '\r' if extinf.endswith('\r') else ''
+    line = extinf[:-1] if cr else extinf
+    head, name = split_extinf(line)
+    head = _put_attr(head, _ATTR_TVG_ID_SET, 'tvg-id', tvg_id)
+    if new_name and ',' in line:
+        name = new_name
+    return head + (',' + name if ',' in line else '') + cr
+
+
+def extract_extra(text, wanted=None):
+    """Z playlistu vyberie záznamy, ktorých tvg-id (bez '@...', bez ohľadu na veľkosť
+    písmen) je v `wanted` (predvolene EXTRA_SPORT), a tvg-id prepíše na hodnotu z `wanted`.
+    Každé ID sa berie raz (prvý výskyt). Pri predvolenom `wanted` sa kanálom z EXTRA_NAMES
+    zmení názov. Vráti (text záznamov, počet kanálov)."""
+    names = {k.casefold(): v for k, v in EXTRA_NAMES.items()} if wanted is None else {}
+    lookup = {k.casefold(): v for k, v in (EXTRA_SPORT if wanted is None else wanted).items()}
+    out, entry, seen = [], [], set()
+    for line in text.replace('\r\n', '\n').split('\n'):
+        if not entry:
+            if line.startswith('#EXTINF'):
+                entry = [line]
+            continue
+        entry.append(line)
+        if line.strip() and not line.startswith('#'):        # adresa ukončuje záznam
+            key = _entry_tvg_id(entry[0])
+            if key in lookup and key not in seen:
+                seen.add(key)
+                out.extend([_set_tvg_id(entry[0], lookup[key], names.get(key))] + entry[1:])
+            entry = []
+    return ('\n'.join(out) + '\n' if out else ''), len(seen)
+
+
+def append_extra(text, extra):
+    """Pripojí záznamy z `extra` na koniec playlistu; záznam, ktorého tvg-id už v playliste
+    je (bez ohľadu na veľkosť písmen), sa preskočí. Vráti (text, počet pripojených)."""
+    if not extra:
+        return text, 0
+    have = {_entry_tvg_id(m) for m in re.findall(r'#EXTINF[^\n]*', text)}
+    new, _skipped = _drop_entries(extra, lambda extinf: _entry_tvg_id(extinf) in have)
+    n = count_channels(new)
+    if not n:
+        return text, 0
+    base = text if text.endswith('\n') or not text else text + '\n'
+    return base + new.strip('\n') + '\n', n
+
+
+class Extra:
+    """Zdroj športových kanálov (sk.m3u). `count` a `note` vyplní fetch_extra()."""
+
+    def __init__(self, url, path):
+        self.url = url
+        self.path = path
+        self.count = 0
+        self.note = ''
+
+
+def fetch_extra(extra, timeout=30, opener=urllib.request.urlopen):
+    """Stiahne sk.m3u, vyberie športové kanály a uloží ich do `extra.path`. Pri akejkoľvek
+    chybe (sieť, zlý obsah, chýbajú všetky kanály) ostáva predošlá kópia a dôvod je v
+    `extra.note`. Nikdy nevyhodí výnimku. Vráti True, keď sa stiahlo."""
+    extra.note = ''
+    try:
+        text = download(extra.url, timeout, opener)
+        if not text.lstrip().startswith('#EXTM3U'):
+            raise PlaylistError('chýba hlavička #EXTM3U')
+        block, n = extract_extra(text)
+        if not n:
+            raise PlaylistError('nenašiel sa žiadny z očakávaných športových kanálov')
+        write_atomic(extra.path, block)
+        extra.count = n
+        return True
+    except Exception as exc:
+        old = read_text(extra.path) or ''
+        extra.count = count_channels(old)
+        extra.note = 'športové kanály (sk.m3u): %s%s' % (
+            exc, ', ostáva posledná uložená kópia' if old else '')
+        return False
+
+
 # --- výsledný lokálny playlist -------------------------------------------------
 
 class Options:
-    """Nastavenia výstupu (skupiny, číslovanie, skrytie bez EPG, ISA). `report` vyplní
-    render(): `no_epg` (vynechané názvy), `note` (dôvod, prečo sa niečo preskočilo) a
-    `adaptive` (počet kanálov, ktoré dostali inputstream.adaptive)."""
+    """Nastavenia výstupu (skupiny, číslovanie, skrytie bez EPG, ISA, športové kanály zo
+    sk.m3u). `report` vyplní render(): `no_epg` (vynechané názvy), `note` (dôvod, prečo sa
+    niečo preskočilo), `adaptive` (počet kanálov s inputstream.adaptive) a `extra`
+    (počet pripojených športových kanálov)."""
 
     def __init__(self, groups=False, chno_start=DEFAULT_CHNO_START, hide_no_epg=False,
-                 epg_path=None, adaptive=False):
+                 epg_path=None, adaptive=False, extra_path=None):
+        self.extra_path = extra_path
         self.adaptive = bool(adaptive)
         self.groups = bool(groups)
         self.chno_start = int(chno_start)
         self.hide_no_epg = bool(hide_no_epg) and bool(epg_path)
         self.epg_path = epg_path
-        self.report = {'no_epg': [], 'note': '', 'adaptive': 0}
+        self.report = {'no_epg': [], 'note': '', 'adaptive': 0, 'extra': 0}
+
+    def extra_text(self):
+        """Uložené športové kanály zo sk.m3u (prázdne, keď je funkcia vypnutá alebo súbor chýba)."""
+        return (read_text(self.extra_path) or '') if self.extra_path else ''
 
     def signature(self):
         """Odtlačok nastavení, ktoré menia výstup; prázdny, keď sú obe funkcie vypnuté."""
@@ -499,6 +616,9 @@ class Options:
             parts.append('h' + epg_signature(self.epg_path))
         if self.adaptive:
             parts.append('a')
+        extra = self.extra_text()
+        if extra:
+            parts.append('x' + hashlib.sha1(extra.encode('utf-8')).hexdigest()[:8])
         return ','.join(parts)
 
 
@@ -512,13 +632,15 @@ def filter_signature(keys, opts=None):
 
 
 def render(fixed, o2=None, opts=None):
-    """Z playlistu s opravenými ID vyrobí lokálny: filter duplicít s O2 TV, potom
-    voliteľne skrytie bez EPG a skupiny s číslovaním. Vráti (text, vynechané
-    duplicity); podrobnosti dopĺňa do `opts.report`."""
+    """Z playlistu s opravenými ID vyrobí lokálny: pripojí športové kanály zo sk.m3u
+    (ak sú zapnuté), filter duplicít s O2 TV, potom voliteľne skrytie bez EPG a skupiny
+    s číslovaním. Vráti (text, vynechané duplicity); podrobnosti dopĺňa do `opts.report`."""
+    if opts is not None:
+        fixed, n_extra = append_extra(fixed, opts.extra_text())
     shown, removed = filter_duplicates(fixed, o2)
     if opts is None:
         return shown, removed
-    opts.report = {'no_epg': [], 'note': '', 'adaptive': 0}
+    opts.report = {'no_epg': [], 'note': '', 'adaptive': 0, 'extra': n_extra}
     notes = []
     if opts.hide_no_epg:
         shown, no_epg, note = hide_no_epg(shown, epg_channel_ids(opts.epg_path))
@@ -543,12 +665,13 @@ def render(fixed, o2=None, opts=None):
 
 
 def refresh(url, local_path, raw_path=None, o2=None, timeout=30, opener=urllib.request.urlopen,
-            opts=None):
+            opts=None, extra=None):
     """Stiahne, opraví a zapíše playlist. Vráti (kanály, zmenených ID, zmenil sa
     súbor, názvy vynechaných duplicít). Pri akejkoľvek chybe vyhodí výnimku a starý
     súbor ostane nedotknutý. `raw_path` dostane playlist bez filtra (na lokálne
     prefiltrovanie, keď sa zmení zoznam O2 TV), `o2` sú kľúče z o2_keys(), `opts`
-    je Options (skupiny, číslovanie, skrytie bez EPG)."""
+    je Options (skupiny, číslovanie, skrytie bez EPG). `extra` (Extra) sa stiahne po
+    hlavnom playliste; jeho zlyhanie playlist nepokazí (dôvod je v `extra.note`)."""
     text = download(url, timeout, opener)
     old = read_text(raw_path or local_path)
     old_count = count_channels(old) if old else 0
@@ -556,6 +679,8 @@ def refresh(url, local_path, raw_path=None, o2=None, timeout=30, opener=urllib.r
     fixed, changed = fix_playlist(text)
     if raw_path:
         write_atomic(raw_path, fixed)
+    if extra is not None:
+        fetch_extra(extra, timeout, opener)
     shown, removed = render(fixed, o2, opts)
     return n, changed, write_atomic(local_path, shown), removed
 

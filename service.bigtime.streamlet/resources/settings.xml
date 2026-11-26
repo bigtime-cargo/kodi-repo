@@ -8,6 +8,16 @@
           <default>https://repo.streamlet.info/playlists/cz.m3u</default>
           <control type="edit" format="string"><heading>URL playlistu</heading></control>
         </setting>
+        <setting id="extra_sport" type="boolean" label="Pridať športové kanály zo slovenského playlistu (Canal+ Sport 1-8, EPG z toho istého súboru)">
+          <level>0</level>
+          <default>true</default>
+          <control type="toggle"/>
+        </setting>
+        <setting id="extra_playlist_url" type="string" label="URL slovenského playlistu (zdroj športových kanálov)">
+          <level>0</level>
+          <default>https://repo.streamlet.info/playlists/sk.m3u</default>
+          <control type="edit" format="string"><heading>URL slovenského playlistu</heading></control>
+        </setting>
         <setting id="epg_url" type="string" label="URL EPG (zdroj stiahnutia; v novej inštancii bez lokálnej kópie)">
           <level>0</level>
           <default>https://www.open-epg.com/files/czech.xml</default>
